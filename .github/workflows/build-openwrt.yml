@@ -1,0 +1,105 @@
+name: Build OpenWrt firmware
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - ".config"
+      - "diy-part1.sh"
+      - "diy-part2.sh"
+      - ".github/workflows/build-openwrt.yml"
+  schedule:
+    - cron: "0 16 * * *"
+
+env:
+  REPO_URL: https://github.com/openwrt/openwrt
+  REPO_BRANCH: openwrt-24.10
+  CONFIG_FILE: .config
+  DIY_P1_SH: diy-part1.sh
+  DIY_P2_SH: diy-part2.sh
+  TZ: UTC
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify configuration
+        run: |
+          test -f "${CONFIG_FILE}" || {
+            echo "::error::Missing ${CONFIG_FILE}. Add the generated OpenWrt .config file."
+            exit 1
+          }
+
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get -y install \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler fastjar flex gawk gettext gcc-multilib \
+            g++-multilib git git-lfs gperf haveged help2man intltool libelf-dev libglib2.0-dev \
+            libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev libncurses5-dev libreadline-dev libssl-dev \
+            libtool libtool-bin lrzsz msmtp ninja-build p7zip p7zip-full patch pkgconf python3-pyelftools \
+            python3-setuptools qemu-utils rsync scons squashfs-tools swig texinfo uglifyjs unzip \
+            vim wget xmlto xxd zlib1g-dev
+
+      - name: Clone OpenWrt
+        run: |
+          git clone --depth 1 --branch "$REPO_BRANCH" "$REPO_URL" openwrt
+
+      - name: Load feeds configuration
+        run: |
+          if [ -f feeds.conf ]; then
+            cp -f feeds.conf openwrt/feeds.conf
+          fi
+
+      - name: Run part 1 customization
+        run: |
+          chmod +x "$DIY_P1_SH"
+          cd openwrt
+          ../"$DIY_P1_SH"
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Run part 2 customization
+        run: |
+          chmod +x "$DIY_P2_SH"
+          cd openwrt
+          ../"$DIY_P2_SH"
+
+      - name: Load firmware configuration
+        run: cp -f "$CONFIG_FILE" openwrt/.config
+
+      - name: Prepare build
+        working-directory: openwrt
+        run: |
+          make defconfig
+          echo "CONFIG_CCACHE=y" >> .config
+          make download -j"$(nproc)"
+          find dl -size -1024c -exec ls -l {} \; -exec rm -f {} +
+
+      - name: Compile firmware
+        working-directory: openwrt
+        run: |
+          make -j"$(nproc)" || make -j1 V=s
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: openwrt-firmware
+          path: openwrt/bin/targets/
+          if-no-files-found: error
